@@ -1,4 +1,4 @@
-
+import shutil
 import os
 import tempfile
 from pathlib import Path
@@ -65,3 +65,9 @@ async def convert(file: UploadFile = File(...)):
         status_code=501,
         detail="ระบบแปลงโมเดลยังอยู่ระหว่างพัฒนา"
     )
+@app.get("/tools")
+def check_tools():
+    return {
+        "rbx_util": shutil.which("rbx-util"),
+        "status": "checking"
+    }
