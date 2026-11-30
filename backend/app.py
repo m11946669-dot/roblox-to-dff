@@ -1,124 +1,283 @@
 
+import os
+import re
 import shutil
-import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
+import subprocess
 from pathlib import Path
+from io import BytesIO
+from xml.etree import ElementTree as ET
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
-app = FastAPI(title="Roblox to DFF Converter", version="0.4.0")
 
+app = FastAPI(
+    title="Roblox to DFF Converter API",
+    version="0.2.0",
+    description="Roblox model inspection and conversion API"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+MAX_FILE_SIZE = 50 * 1024 * 1024
+
+ASSET_PROPERTIES = [
+    "MeshId",
+    "MeshContent",
+    "TextureID",
+    "TextureContent",
+    "ColorMapContent",
+    "RoughnessMapContent",
+    "MetalnessMapContent",
+    "ColorMap",
+    "RoughnessMap",
+    "MetalnessMap",
+]
+
+
+# -------------------------
+# BASIC
+# -------------------------
 
 @app.get("/")
 def home():
-    return {"message": "Roblox to DFF Converter API"}
+    return {
+        "status": "ok",
+        "name": "Roblox to DFF Converter API",
+        "version": "0.2.0",
+        "docs": "/docs"
+    }
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "message": "API is running"
+    }
 
 
 @app.get("/tools")
-def check_tools():
+def tools():
     return {
         "rbx_util": shutil.which("rbx-util"),
         "status": "ready" if shutil.which("rbx-util") else "missing"
     }
 
 
-@app.post("/convert")
-async def convert(file: UploadFile = File(...)):
-    if not shutil.which("rbx-util"):
-        raise HTTPException(500, "rbx-util not installed")
+# -------------------------
+# FILE HELPERS
+# -------------------------
 
-    suffix = Path(file.filename or "").suffix.lower()
-    formats = {
-        ".rbxm": ".rbxmx",
-        ".rbxl": ".rbxlx"
-    }
-
-    if suffix not in formats:
-        raise HTTPException(400, "รองรับเฉพาะ .rbxm และ .rbxl")
-
+async def read_upload(file: UploadFile):
     data = await file.read()
 
-    if not data or len(data) > 50 * 1024 * 1024:
-        raise HTTPException(400, "ไฟล์ว่างหรือมีขนาดเกิน 50 MB")
+    if not data:
+        raise HTTPException(
+            status_code=400,
+            detail="ไฟล์ว่าง"
+        )
+
+    if len(data) > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=400,
+            detail="ไฟล์มีขนาดเกิน 50 MB"
+        )
+
+    return data
+
+
+def parse_xml(data: bytes):
+    try:
+        return ET.fromstring(data)
+    except ET.ParseError:
+        raise HTTPException(
+            status_code=400,
+            detail="ไฟล์ XML ไม่ถูกต้อง"
+        )
+
+
+def read_properties(item):
+    result = {}
+
+    properties = item.find("Properties")
+
+    if properties is None:
+        return result
+
+    for prop in properties:
+        name = prop.attrib.get("name")
+
+        if not name:
+            continue
+
+        value = "".join(prop.itertext()).strip()
+        result[name] = value
+
+    return result
+
+
+def get_mesh_name(item, values):
+    return values.get(
+        "Name",
+        item.attrib.get("referent", "MeshPart")
+    )
+
+
+def get_surface_appearance(item):
+    appearances = []
+
+    for child in item.iter("Item"):
+        if child.attrib.get("class") != "SurfaceAppearance":
+            continue
+
+        values = read_properties(child)
+
+        appearance = {}
+
+        for key in [
+            "ColorMapContent",
+            "RoughnessMapContent",
+            "MetalnessMapContent",
+            "ColorMap",
+            "RoughnessMap",
+            "MetalnessMap"
+        ]:
+            if values.get(key):
+                appearance[key] = values[key]
+
+        if appearance:
+            appearances.append(appearance)
+
+    return appearances
+
+
+def get_asset_ids(value):
+    if not value:
+        return []
+
+    return re.findall(r"\d{5,}", str(value))
+
+
+def check_extension(file, allowed):
+    filename = file.filename or ""
+    extension = Path(filename).suffix.lower()
+
+    if extension not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail="นามสกุลไฟล์ไม่ถูกต้อง"
+        )
+
+    return extension
+
+
+# -------------------------
+# CONVERT RBXM / RBXL
+# -------------------------
+
+@app.post("/convert")
+async def convert(file: UploadFile = File(...)):
+    extension = check_extension(
+        file,
+        [".rbxm", ".rbxl"]
+    )
+
+    data = await read_upload(file)
+
+    if not shutil.which("rbx-util"):
+        raise HTTPException(
+            status_code=500,
+            detail="ไม่พบ rbx-util ในเซิร์ฟเวอร์"
+        )
+
+    output_extension = (
+        ".rbxmx" if extension == ".rbxm"
+        else ".rbxlx"
+    )
 
     try:
-        with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / f"input{suffix}"
-            output = Path(folder) / f"output{formats[suffix]}"
-            source.write_bytes(data)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / f"input{extension}"
+            output_path = Path(temp_dir) / f"output{output_extension}"
+
+            input_path.write_bytes(data)
 
             result = subprocess.run(
-                ["rbx-util", "convert", str(source), str(output)],
+                [
+                    "rbx-util",
+                    "convert",
+                    str(input_path),
+                    str(output_path)
+                ],
                 capture_output=True,
                 text=True,
                 timeout=120
             )
 
-            if result.returncode != 0 or not output.exists():
+            if result.returncode != 0:
                 raise HTTPException(
-                    422,
-                    "อ่านไฟล์ Roblox ไม่สำเร็จ: " + result.stderr[-1000:]
+                    status_code=400,
+                    detail="แปลงไฟล์ไม่สำเร็จ: " + (
+                        result.stderr[-1500:]
+                        if result.stderr
+                        else "Unknown error"
+                    )
                 )
 
-            converted = output.read_bytes()
+            if not output_path.exists():
+                raise HTTPException(
+                    status_code=500,
+                    detail="ไม่พบไฟล์ผลลัพธ์"
+                )
+
+            output_data = output_path.read_bytes()
 
         return Response(
-            content=converted,
+            content=output_data,
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition":
-                f'attachment; filename="converted{formats[suffix]}"'
+                f'attachment; filename="converted{output_extension}"'
             }
         )
 
     except subprocess.TimeoutExpired:
-        raise HTTPException(408, "ใช้เวลาแปลงนานเกินไป")
+        raise HTTPException(
+            status_code=408,
+            detail="ใช้เวลาแปลงไฟล์นานเกินไป"
+        )
 
 
-def read_properties(item):
-    props = item.find("Properties")
-    values = {}
-
-    if props is not None:
-        for prop in props:
-            name = prop.attrib.get("name")
-            if name:
-                values[name] = "".join(prop.itertext()).strip()
-
-    return values
-
+# -------------------------
+# INSPECT MODEL
+# -------------------------
 
 @app.post("/inspect")
-async def inspect_model(file: UploadFile = File(...)):
-    if not (file.filename or "").lower().endswith(".rbxmx"):
-        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+async def inspect(file: UploadFile = File(...)):
+    check_extension(file, [".rbxmx", ".rbxlx"])
 
-    data = await file.read()
-
-    if not data or len(data) > 50 * 1024 * 1024:
-        raise HTTPException(400, "ไฟล์ว่างหรือมีขนาดเกิน 50 MB")
-
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
-        raise HTTPException(400, "ไฟล์ XML ไม่ถูกต้อง")
+    data = await read_upload(file)
+    root = parse_xml(data)
 
     parts = []
 
     for item in root.iter("Item"):
-        values = read_properties(item)
-
         parts.append({
-            "class": item.attrib.get("class"),
-            "name": values.get("Name", ""),
-            "referent": item.attrib.get("referent")
+            "class": item.attrib.get("class", ""),
+            "name": get_mesh_name(
+                item,
+                read_properties(item)
+            ),
+            "referent": item.attrib.get("referent", "")
         })
 
     return {
@@ -128,20 +287,16 @@ async def inspect_model(file: UploadFile = File(...)):
     }
 
 
+# -------------------------
+# GEOMETRY INFORMATION
+# -------------------------
+
 @app.post("/geometry")
-async def inspect_geometry(file: UploadFile = File(...)):
-    if not (file.filename or "").lower().endswith(".rbxmx"):
-        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+async def geometry(file: UploadFile = File(...)):
+    check_extension(file, [".rbxmx"])
 
-    data = await file.read()
-
-    if not data or len(data) > 50 * 1024 * 1024:
-        raise HTTPException(400, "ไฟล์ว่างหรือมีขนาดเกิน 50 MB")
-
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
-        raise HTTPException(400, "ไฟล์ XML ไม่ถูกต้อง")
+    data = await read_upload(file)
+    root = parse_xml(data)
 
     meshes = []
 
@@ -150,33 +305,25 @@ async def inspect_geometry(file: UploadFile = File(...)):
             continue
 
         values = read_properties(item)
-        textures = []
 
-        for child in item.findall("Item"):
-            if child.attrib.get("class") == "SurfaceAppearance":
-                surface = read_properties(child)
+        mesh_id = (
+            values.get("MeshId")
+            or values.get("MeshContent")
+            or ""
+        )
 
-                textures.append({
-                    key: surface.get(key, "")
-                    for key in [
-                        "ColorMap",
-                        "ColorMapContent",
-                        "NormalMap",
-                        "NormalMapContent",
-                        "RoughnessMap",
-                        "RoughnessMapContent",
-                        "MetalnessMap",
-                        "MetalnessMapContent"
-                    ]
-                    if surface.get(key)
-                })
+        texture_id = (
+            values.get("TextureID")
+            or values.get("TextureContent")
+            or ""
+        )
 
         meshes.append({
-            "name": values.get("Name", ""),
-            "mesh": values.get("MeshId") or values.get("MeshContent", ""),
-            "texture": values.get("TextureID") or values.get("TextureContent", ""),
-            "size": values.get("size") or values.get("Size", ""),
-            "surface_appearance": textures
+            "name": get_mesh_name(item, values),
+            "mesh": mesh_id,
+            "texture": texture_id,
+            "size": values.get("size", ""),
+            "surface_appearance": get_surface_appearance(item)
         })
 
     return {
@@ -185,44 +332,31 @@ async def inspect_geometry(file: UploadFile = File(...)):
         "meshes": meshes
     }
 
-import re
-import requests
-from fastapi.responses import JSONResponse
+
+# -------------------------
+# ASSET ID CHECK
+# -------------------------
 
 @app.post("/asset-check")
 async def asset_check(file: UploadFile = File(...)):
-    if not (file.filename or "").lower().endswith(".rbxmx"):
-        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+    check_extension(file, [".rbxmx"])
 
-    data = await file.read()
-
-    if not data or len(data) > 50 * 1024 * 1024:
-        raise HTTPException(400, "ไฟล์ว่างหรือเกิน 50 MB")
-
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
-        raise HTTPException(400, "XML ไม่ถูกต้อง")
+    data = await read_upload(file)
+    root = parse_xml(data)
 
     asset_ids = set()
 
     for item in root.iter("Item"):
-        if item.attrib.get("class") != "MeshPart":
-            continue
-
         values = read_properties(item)
 
-        for key in ("MeshId", "MeshContent", "TextureID", "TextureContent"):
-            value = values.get(key, "")
-            match = re.search(r"rbxassetid://(\d+)", value)
+        for key in ASSET_PROPERTIES:
+            for asset_id in get_asset_ids(values.get(key, "")):
+                asset_ids.add(asset_id)
 
-            if match:
-                asset_ids.add(match.group(1))
-
-    results = []
+    assets = []
 
     for asset_id in sorted(asset_ids):
-        results.append({
+        assets.append({
             "asset_id": asset_id,
             "status": "needs_access_check",
             "message": "พบ Asset ID แล้ว แต่ยังไม่ได้ดาวน์โหลด"
@@ -230,25 +364,21 @@ async def asset_check(file: UploadFile = File(...)):
 
     return {
         "status": "ok",
-        "total_assets": len(results),
-        "assets": results
+        "total_assets": len(assets),
+        "assets": assets
     }
-@app.post("/asset-check")
+
+
+# -------------------------
+# EXPORT INFORMATION
+# -------------------------
 
 @app.post("/export-info")
 async def export_info(file: UploadFile = File(...)):
-    if not (file.filename or "").lower().endswith(".rbxmx"):
-        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+    check_extension(file, [".rbxmx"])
 
-    data = await file.read()
-
-    if not data or len(data) > 50 * 1024 * 1024:
-        raise HTTPException(400, "ไฟล์ว่างหรือเกิน 50 MB")
-
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError:
-        raise HTTPException(400, "XML ไม่ถูกต้อง")
+    data = await read_upload(file)
+    root = parse_xml(data)
 
     meshes = []
 
@@ -258,17 +388,47 @@ async def export_info(file: UploadFile = File(...)):
 
         values = read_properties(item)
 
+        mesh_id = (
+            values.get("MeshId")
+            or values.get("MeshContent")
+            or ""
+        )
+
+        texture_id = (
+            values.get("TextureID")
+            or values.get("TextureContent")
+            or ""
+        )
+
         meshes.append({
-            "name": item.attrib.get("referent", "MeshPart"),
-            "mesh_id": values.get("MeshId", ""),
-            "texture_id": values.get("TextureID", ""),
+            "name": get_mesh_name(item, values),
+            "mesh_id": mesh_id,
+            "texture_id": texture_id,
             "size": values.get("size", ""),
+            "surface_appearance": get_surface_appearance(item)
         })
+
+    ready = (
+        len(meshes) > 0
+        and all(mesh.get("mesh_id") for mesh in meshes)
+    )
 
     return {
         "status": "ok",
         "total_meshes": len(meshes),
         "ready_for_export": False,
-        "message": "ตรวจพบ Mesh แล้ว แต่ยังต้องแปลง Geometry และ Texture ก่อนสร้าง DFF/TXD",
+        "mesh_ids_found": sum(
+            1 for mesh in meshes if mesh["mesh_id"]
+        ),
+        "texture_ids_found": sum(
+            1 for mesh in meshes
+            if mesh["texture_id"]
+            or mesh["surface_appearance"]
+        ),
+        "message": (
+            "อ่านข้อมูล Mesh สำเร็จ"
+            if ready
+            else "พบ Mesh แต่ยังมีข้อมูลบางส่วนที่ต้องตรวจสอบ"
+        ),
         "meshes": meshes
     }
