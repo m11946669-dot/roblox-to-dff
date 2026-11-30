@@ -184,3 +184,52 @@ async def inspect_geometry(file: UploadFile = File(...)):
         "mesh_count": len(meshes),
         "meshes": meshes
     }
+
+import re
+import requests
+from fastapi.responses import JSONResponse
+
+@app.post("/asset-check")
+async def asset_check(file: UploadFile = File(...)):
+    if not (file.filename or "").lower().endswith(".rbxmx"):
+        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+
+    data = await file.read()
+
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(400, "ไฟล์ว่างหรือเกิน 50 MB")
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise HTTPException(400, "XML ไม่ถูกต้อง")
+
+    asset_ids = set()
+
+    for item in root.iter("Item"):
+        if item.attrib.get("class") != "MeshPart":
+            continue
+
+        values = read_properties(item)
+
+        for key in ("MeshId", "MeshContent", "TextureID", "TextureContent"):
+            value = values.get(key, "")
+            match = re.search(r"rbxassetid://(\d+)", value)
+
+            if match:
+                asset_ids.add(match.group(1))
+
+    results = []
+
+    for asset_id in sorted(asset_ids):
+        results.append({
+            "asset_id": asset_id,
+            "status": "needs_access_check",
+            "message": "พบ Asset ID แล้ว แต่ยังไม่ได้ดาวน์โหลด"
+        })
+
+    return {
+        "status": "ok",
+        "total_assets": len(results),
+        "assets": results
+    }
