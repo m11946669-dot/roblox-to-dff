@@ -233,3 +233,4 @@ async def asset_check(file: UploadFile = File(...)):
         "total_assets": len(results),
         "assets": results
     }
+@app.post("/asset-check")
