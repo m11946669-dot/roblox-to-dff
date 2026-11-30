@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import Response
 
-app = FastAPI(title="Roblox to DFF Converter", version="0.3.0")
+app = FastAPI(title="Roblox to DFF Converter", version="0.4.0")
 
 
 @app.get("/")
@@ -25,7 +25,7 @@ def health():
 def check_tools():
     return {
         "rbx_util": shutil.which("rbx-util"),
-        "status": "ready"
+        "status": "ready" if shutil.which("rbx-util") else "missing"
     }
 
 
@@ -82,6 +82,19 @@ async def convert(file: UploadFile = File(...)):
         raise HTTPException(408, "ใช้เวลาแปลงนานเกินไป")
 
 
+def read_properties(item):
+    props = item.find("Properties")
+    values = {}
+
+    if props is not None:
+        for prop in props:
+            name = prop.attrib.get("name")
+            if name:
+                values[name] = "".join(prop.itertext()).strip()
+
+    return values
+
+
 @app.post("/inspect")
 async def inspect_model(file: UploadFile = File(...)):
     if not (file.filename or "").lower().endswith(".rbxmx"):
@@ -100,14 +113,7 @@ async def inspect_model(file: UploadFile = File(...)):
     parts = []
 
     for item in root.iter("Item"):
-        props = item.find("Properties")
-        if props is None:
-            continue
-
-        values = {
-            p.attrib.get("name"): p.text or ""
-            for p in props
-        }
+        values = read_properties(item)
 
         parts.append({
             "class": item.attrib.get("class"),
@@ -120,6 +126,7 @@ async def inspect_model(file: UploadFile = File(...)):
         "total": len(parts),
         "parts": parts
     }
+
 
 @app.post("/geometry")
 async def inspect_geometry(file: UploadFile = File(...)):
@@ -136,38 +143,30 @@ async def inspect_geometry(file: UploadFile = File(...)):
     except ET.ParseError:
         raise HTTPException(400, "ไฟล์ XML ไม่ถูกต้อง")
 
-    def get_properties(item):
-        props = item.find("Properties")
-        result = {}
-
-        if props is not None:
-            for prop in props:
-                name = prop.attrib.get("name")
-                if name:
-                    result[name] = "".join(prop.itertext()).strip()
-
-        return result
-
     meshes = []
 
     for item in root.iter("Item"):
         if item.attrib.get("class") != "MeshPart":
             continue
 
-        values = get_properties(item)
-
+        values = read_properties(item)
         textures = []
 
         for child in item.findall("Item"):
             if child.attrib.get("class") == "SurfaceAppearance":
-                surface = get_properties(child)
+                surface = read_properties(child)
+
                 textures.append({
                     key: surface.get(key, "")
                     for key in [
-                        "ColorMap", "ColorMapContent",
-                        "NormalMap", "NormalMapContent",
-                        "RoughnessMap", "RoughnessMapContent",
-                        "MetalnessMap", "MetalnessMapContent"
+                        "ColorMap",
+                        "ColorMapContent",
+                        "NormalMap",
+                        "NormalMapContent",
+                        "RoughnessMap",
+                        "RoughnessMapContent",
+                        "MetalnessMap",
+                        "MetalnessMapContent"
                     ]
                     if surface.get(key)
                 })
@@ -176,6 +175,7 @@ async def inspect_geometry(file: UploadFile = File(...)):
             "name": values.get("Name", ""),
             "mesh": values.get("MeshId") or values.get("MeshContent", ""),
             "texture": values.get("TextureID") or values.get("TextureContent", ""),
+            "size": values.get("size") or values.get("Size", ""),
             "surface_appearance": textures
         })
 
