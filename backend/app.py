@@ -234,3 +234,41 @@ async def asset_check(file: UploadFile = File(...)):
         "assets": results
     }
 @app.post("/asset-check")
+
+@app.post("/export-info")
+async def export_info(file: UploadFile = File(...)):
+    if not (file.filename or "").lower().endswith(".rbxmx"):
+        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+
+    data = await file.read()
+
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(400, "ไฟล์ว่างหรือเกิน 50 MB")
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise HTTPException(400, "XML ไม่ถูกต้อง")
+
+    meshes = []
+
+    for item in root.iter("Item"):
+        if item.attrib.get("class") != "MeshPart":
+            continue
+
+        values = read_properties(item)
+
+        meshes.append({
+            "name": item.attrib.get("referent", "MeshPart"),
+            "mesh_id": values.get("MeshId", ""),
+            "texture_id": values.get("TextureID", ""),
+            "size": values.get("size", ""),
+        })
+
+    return {
+        "status": "ok",
+        "total_meshes": len(meshes),
+        "ready_for_export": False,
+        "message": "ตรวจพบ Mesh แล้ว แต่ยังต้องแปลง Geometry และ Texture ก่อนสร้าง DFF/TXD",
+        "meshes": meshes
+    }
