@@ -120,3 +120,67 @@ async def inspect_model(file: UploadFile = File(...)):
         "total": len(parts),
         "parts": parts
     }
+
+@app.post("/geometry")
+async def inspect_geometry(file: UploadFile = File(...)):
+    if not (file.filename or "").lower().endswith(".rbxmx"):
+        raise HTTPException(400, "กรุณาเลือกไฟล์ .rbxmx")
+
+    data = await file.read()
+
+    if not data or len(data) > 50 * 1024 * 1024:
+        raise HTTPException(400, "ไฟล์ว่างหรือมีขนาดเกิน 50 MB")
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise HTTPException(400, "ไฟล์ XML ไม่ถูกต้อง")
+
+    def get_properties(item):
+        props = item.find("Properties")
+        result = {}
+
+        if props is not None:
+            for prop in props:
+                name = prop.attrib.get("name")
+                if name:
+                    result[name] = "".join(prop.itertext()).strip()
+
+        return result
+
+    meshes = []
+
+    for item in root.iter("Item"):
+        if item.attrib.get("class") != "MeshPart":
+            continue
+
+        values = get_properties(item)
+
+        textures = []
+
+        for child in item.findall("Item"):
+            if child.attrib.get("class") == "SurfaceAppearance":
+                surface = get_properties(child)
+                textures.append({
+                    key: surface.get(key, "")
+                    for key in [
+                        "ColorMap", "ColorMapContent",
+                        "NormalMap", "NormalMapContent",
+                        "RoughnessMap", "RoughnessMapContent",
+                        "MetalnessMap", "MetalnessMapContent"
+                    ]
+                    if surface.get(key)
+                })
+
+        meshes.append({
+            "name": values.get("Name", ""),
+            "mesh": values.get("MeshId") or values.get("MeshContent", ""),
+            "texture": values.get("TextureID") or values.get("TextureContent", ""),
+            "surface_appearance": textures
+        })
+
+    return {
+        "status": "ok",
+        "mesh_count": len(meshes),
+        "meshes": meshes
+    }
